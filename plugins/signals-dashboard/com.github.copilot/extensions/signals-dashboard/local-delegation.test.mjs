@@ -271,11 +271,11 @@ test("repo/connected argv stays orthogonal to local-delegation preference", () =
     assert.deepEqual(repo.slice(0, -2), [
         "copilot", "--name", "cost-desk",
         "--disable-mcp-server", "teams",
-        "--add-dir", "/workshop",
+        "--allow-all", "--add-dir", "/workshop",
     ]);
     assert.deepEqual(connected.slice(0, -2), [
         "copilot", "--name", "cost-desk",
-        "--add-dir", "/workshop",
+        "--allow-all", "--add-dir", "/workshop",
     ]);
     // Local delegation never injects into argv — only env/prompt.
     assert.equal(repo.includes("local"), false);

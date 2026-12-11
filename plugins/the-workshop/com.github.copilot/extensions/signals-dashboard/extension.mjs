@@ -536,7 +536,9 @@ async function launchDeskConsole(
         // separator, even inside an argument (microsoft/terminal#13264), so a ";"
         // in a group folder or the workshop path would start a command of its
         // own. Refuse to launch; the caller falls back to copying the path.
-        const wtArgs = ["-d", deskPath, cmd, "/d", "/s", "/k", inner];
+        // Local patch (JM): name the tab after the desk and color it blue.
+        const wtArgs = ["--title", deskName, "--suppressApplicationTitle", "--tabColor", "#0078D4",
+            "-d", deskPath, cmd, "/d", "/s", "/k", inner];
         if (wtArgs.some((arg) => arg.includes(";"))) return false;
         if (wt && await trySpawn(wt, wtArgs, { env })) {
             return true;

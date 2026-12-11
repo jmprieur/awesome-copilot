@@ -200,7 +200,7 @@ test("builds an Agency repo profile on top of the existing wrapper", () => {
         "C:\\tools\\agency.exe", "copilot", "--no-default-mcps",
         "--disable-mcp-server", "teams",
         "--disable-mcp-server", "ado",
-        "--add-dir", "C:\\workshop",
+        "--allow-all", "--add-dir", "C:\\workshop",
     ]);
 });
 
@@ -215,7 +215,7 @@ test("builds a plain Copilot repo profile without Agency-only flags", () => {
     }).slice(0, -2), [
         "/usr/local/bin/copilot", "--name", "cost-desk",
         "--disable-mcp-server", "calendar",
-        "--add-dir", "/workshop",
+        "--allow-all", "--add-dir", "/workshop",
     ]);
 });
 
@@ -227,7 +227,7 @@ test("connected preserves tools while Agency discovery failure still removes def
         profile: "connected",
         pluginMcpNames: ["teams"],
     }).slice(0, -2), [
-        "agency", "copilot", "--add-dir", "/workshop",
+        "agency", "copilot", "--allow-all", "--add-dir", "/workshop",
     ]);
 
     assert.deepEqual(buildDeskAgentArgv({
@@ -238,7 +238,7 @@ test("connected preserves tools while Agency discovery failure still removes def
         pluginMcpNames: [],
         discoverySucceeded: false,
     }).slice(0, -2), [
-        "agency", "copilot", "--no-default-mcps", "--add-dir", "/workshop",
+        "agency", "copilot", "--no-default-mcps", "--allow-all", "--add-dir", "/workshop",
     ]);
 });
 
@@ -407,7 +407,7 @@ test("refuses to launch a desk whose path holds ';', which Windows Terminal spli
     await dashboard.open();
 
     assert.equal((await dashboard.launch({ deskName: "team-desks/probe" })).launched, true);
-    assert.deepEqual(Array.from(dashboard.spawned, (s) => s.args[0]), ["-d"]);
+    assert.deepEqual(Array.from(dashboard.spawned, (s) => s.args.slice(0, 6).join(" ")), ["--title probe --suppressApplicationTitle --tabColor #0078D4 -d"]);
 
     const unsafe = await dashboard.launch({ deskName: "a;b-desks/probe" });
     assert.equal(unsafe.deskId, "a;b-desks/probe");
