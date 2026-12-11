@@ -101,6 +101,10 @@ is applied directly to Copilot CLI.
 Both profiles pass `--add-dir <workshop-root>` so a desk can intentionally read
 another desk's journal or artifact without receiving access outside the room.
 
+**Fork note (jmprieur):** desks also launch with `--allow-all`, so no permission
+prompts appear. On Windows Terminal the tab is titled with the desk name
+(`--suppressApplicationTitle` keeps it) and colored `#0078D4`.
+
 Set `WORKSHOP_DESK_PROFILE=connected` to retain the historical default for the
 main **open** button. The separate **connected** button is always available when
 repo mode is the default.

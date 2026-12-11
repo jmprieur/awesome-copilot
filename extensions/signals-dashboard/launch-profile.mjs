@@ -120,6 +120,8 @@ export function buildDeskAgentArgv({
     if (preferences.model) argv.push("--model", preferences.model);
     if (preferences.reasoningEffort) argv.push("--reasoning-effort", preferences.reasoningEffort);
     if (preferences.context) argv.push("--context", preferences.context);
+    // Local patch (JM): desks run unattended, so skip every permission prompt.
+    argv.push("--allow-all");
     argv.push("--add-dir", workshopDir, "--session-id", randomUUID());
     return argv;
 }
