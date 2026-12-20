@@ -59,6 +59,9 @@ If omitted, it falls back to the current working directory.
   that desk in `desks/` and `classroom/`.
 - **Auto-refresh** — the panel refreshes every 5 seconds using a background
   fetch (no full page reload), so scores and escalations stay current smoothly.
+- **Pushed signals** — signals that desks pushed to the checkout's upstream
+  branch but that haven't been pulled yet also show up (see the fork note
+  below).
 - **Summary bar** — desk count, how many are reporting vs. awaiting, an
   escalation badge, and average scores across the room.
 - **Cost-aware desk launch** — **open** starts a repo-profile desk that keeps the
@@ -104,6 +107,37 @@ another desk's journal or artifact without receiving access outside the room.
 **Fork note (jmprieur):** desks also launch with `--allow-all`, so no permission
 prompts appear. On Windows Terminal the tab is titled with the desk name
 (`--suppressApplicationTitle` keeps it) and colored `#0078D4`.
+
+**Fork note (jmprieur): pushed signals.** Desks that run as GitHub Copilot app
+Projects work in their own git worktrees and push their `.signals/` to the
+workshop's upstream branch (for example `origin/master`). Cairn shows those
+signals without waiting for someone to pull:
+
+1. About once a minute (never on every 5-second refresh, and never blocking the
+   page), Cairn runs `git fetch` for the current branch's upstream only. That
+   updates the remote-tracking ref (`origin/master`) and nothing else: no
+   `FETCH_HEAD`, tags, submodules, or auto-gc.
+2. It lists the `desks/`, `classroom/` and `*-desks/` signal files the
+   upstream added or changed since its common ancestor with `HEAD`
+   (`git diff-tree`), reads them with `git cat-file`, and merges them with the
+   local files, keeping the newer copy when both have the same file.
+
+Cairn does **not** pull, merge, stash, reset, or check anything out. Desks
+launched from Cairn may be editing and committing in that same checkout at any
+moment, and a pull or fast-forward would take the index lock and rewrite files
+under them (and would be refused anyway whenever local `master` is ahead). The
+checkout itself still needs a normal `git pull` now and then.
+
+If git is missing, the folder isn't a git checkout, `HEAD` is detached, there's
+no upstream, or the fetch fails (offline, auth), the board just shows local
+signals plus a small `⇣` note in the summary bar. A desk that so far exists
+only upstream is listed with **pushed · not pulled** instead of the open
+buttons. The `refresh` action waits for a fresh fetch and reports
+`pushedSignals` status.
+
+Turn it off with `WORKSHOP_PULL_SIGNALS=off` (also `0`, `false`, `no`), or per
+panel by opening the canvas with `pullSignals: false` (`true` turns it back on
+for that panel).
 
 Set `WORKSHOP_DESK_PROFILE=connected` to retain the historical default for the
 main **open** button. The separate **connected** button is always available when

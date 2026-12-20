@@ -37,6 +37,10 @@
               "long_context"
             ],
             "description": "Optional context tier for new desk sessions; requires model support."
+          },
+          "pullSignals": {
+            "type": "boolean",
+            "description": "Also show signals pushed to the workshop checkout's upstream branch but not pulled yet (git fetch about once a minute; never changes the checkout). Defaults to true unless WORKSHOP_PULL_SIGNALS=off."
           }
         },
         "required": [
@@ -46,7 +50,7 @@
       "actions": [
         {
           "name": "refresh",
-          "description": "Force-refresh the signals dashboard and return current signal data as JSON. Each desk has deskName (its folder), group (desks, classroom, or a *-desks folder), and a unique deskId (<group>/<deskName>)."
+          "description": "Force-refresh the signals dashboard (including a fetch of pushed signals when enabled) and return current signal data as JSON. Each desk has deskName (its folder), group (desks, classroom, or a *-desks folder), and a unique deskId (<group>/<deskName>)."
         },
         {
           "name": "stash",

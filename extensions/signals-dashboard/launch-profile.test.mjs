@@ -2,9 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import vm from "node:vm";
 import {
     buildDeskAgentArgv,
@@ -18,7 +18,7 @@ import {
     resolveDeskLaunchPreferences,
 } from "./launch-profile.mjs";
 
-async function loadDashboard(t, platform = process.platform, { wrapStat } = {}) {
+async function loadDashboard(t, platform = process.platform, { wrapStat, extraPath } = {}) {
     const root = mkdtempSync(join(tmpdir(), "workshop-launch-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const bin = join(root, "bin");
@@ -31,7 +31,7 @@ async function loadDashboard(t, platform = process.platform, { wrapStat } = {}) 
     const imports = new Map();
     for (const specifier of [
         "node:http", "node:fs", "node:fs/promises", "node:path", "node:child_process", "node:crypto",
-        "./launch-profile.mjs", "./local-delegation.mjs",
+        "./launch-profile.mjs", "./local-delegation.mjs", "./pushed-signals.mjs",
     ]) {
         imports.set(specifier, await import(specifier.startsWith(".")
             ? new URL(specifier, import.meta.url).href : specifier));
@@ -42,7 +42,12 @@ async function loadDashboard(t, platform = process.platform, { wrapStat } = {}) 
         process: {
             ...process,
             platform,
-            env: { ...process.env, PATH: bin, PATHEXT: ".EXE", WORKSHOP_DESK_AGENT: "copilot" },
+            env: {
+                ...process.env,
+                PATH: extraPath ? [bin, extraPath].join(delimiter) : bin,
+                PATHEXT: ".EXE",
+                WORKSHOP_DESK_AGENT: "copilot",
+            },
         },
         Buffer, URL, console, setTimeout, clearTimeout,
     });
@@ -568,4 +573,75 @@ test("the summary bar shows a real honesty gap while another desk awaits its fir
     const html = await (await fetch(url)).text();
     assert.doesNotMatch(html, /gap NaN/);
     assert.match(html, /title="1 outcome signal, avg gap: 1\.0">🔍 gap 1\.0</);
+});
+
+function findGitDir() {
+    const names = process.platform === "win32" ? ["git.exe"] : ["git"];
+    for (const dir of (process.env.PATH || "").split(delimiter)) {
+        for (const name of names) {
+            try {
+                if (statSync(join(dir, name)).isFile()) return dirname(join(dir, name));
+            } catch {}
+        }
+    }
+    return null;
+}
+
+function runGitSync(cwd, ...args) {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+}
+
+test("the board shows signals pushed upstream but not pulled, without changing the checkout", { skip: !findGitDir() }, async (t) => {
+    const dashboard = await loadDashboard(t, process.platform, { extraPath: findGitDir() });
+    const { workshopDir } = dashboard;
+    const origin = join(workshopDir, "..", "origin.git");
+    const project = join(workshopDir, "..", "project");
+    const identity = ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false"];
+    writeSignal(workshopDir, "desks/probe", { signal_type: "execution", timestamp: minutesAgo(30) });
+    runGitSync(join(workshopDir, ".."), "init", "-q", "--bare", "-b", "master", origin);
+    runGitSync(workshopDir, "init", "-q", "-b", "master");
+    runGitSync(workshopDir, "add", "-A");
+    runGitSync(workshopDir, ...identity, "commit", "-q", "-m", "init");
+    runGitSync(workshopDir, "remote", "add", "origin", origin);
+    runGitSync(workshopDir, "push", "-q", "-u", "origin", "master");
+    runGitSync(join(workshopDir, ".."), "clone", "-q", origin, project);
+    writeSignal(project, "desks/probe", {
+        signal_type: "escalation", timestamp: minutesAgo(1),
+        escalation: { reason: "needs a decision", blocked_on: "pushed blocker" },
+    }, "pushed.json");
+    writeSignal(project, "team-desks/remote", { signal_type: "execution", timestamp: minutesAgo(2) });
+    runGitSync(project, "add", "-A");
+    runGitSync(project, ...identity, "commit", "-q", "-m", "signals");
+    runGitSync(project, "push", "-q", "origin", "HEAD:master");
+    const headBefore = runGitSync(workshopDir, "rev-parse", "HEAD");
+
+    const { url } = await dashboard.open();
+    const { signals, pushedSignals } = await dashboard.action("refresh");
+
+    assert.equal(pushedSignals.status, "ok");
+    assert.equal(pushedSignals.ref, "origin/master");
+    assert.equal(pushedSignals.pushedSignalCount, 2);
+    const probe = signals.find((s) => s.deskId === "desks/probe");
+    assert.equal(probe.signalType, "escalation");
+    assert.equal(probe.escalationBlocked, "pushed blocker");
+    assert.equal(probe.signalCount, 2);
+    const remote = signals.find((s) => s.deskId === "team-desks/remote");
+    assert.equal(remote.pushedOnly, true);
+
+    const html = await (await fetch(url)).text();
+    assert.match(html, /pushed · not pulled/);
+    assert.match(html, /2 pushed signals from origin\/master/);
+    assert.equal(html.includes('data-act="open" data-profile="repo" data-desk="team-desks/remote"'), false);
+
+    assert.equal(runGitSync(workshopDir, "rev-parse", "HEAD"), headBefore);
+    assert.equal(runGitSync(workshopDir, "status", "--porcelain"), "");
+});
+
+test("pullSignals: false keeps the board on local signals only", async (t) => {
+    const dashboard = await loadDashboard(t);
+    await dashboard.open({ pullSignals: false });
+    const { pushedSignals } = await dashboard.action("refresh");
+    assert.equal(pushedSignals, null);
 });
