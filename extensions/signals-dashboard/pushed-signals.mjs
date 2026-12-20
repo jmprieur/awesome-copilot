@@ -69,7 +69,7 @@ export function parseSignalPath(path, isDeskRoot) {
 
 // Combine one desk's local and pushed signal files. Entries are keyed by file
 // name. When both sides hold the same file, the one with the later signal time
-// wins (ties keep the local copy); unparseable entries lose to parseable ones.
+// wins (ties keep the local copy); entries that fail to parse lose to valid ones.
 // local: [{ name, parsed|null, timeMs }]; pushed: [{ name, raw, timeMs }].
 export function mergeSignalEntries(local, pushed) {
     const merged = new Map();
