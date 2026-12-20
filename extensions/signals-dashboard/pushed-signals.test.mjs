@@ -259,3 +259,28 @@ test("detached HEAD is skipped", { skip: !gitPath }, async () => {
         w.cleanup();
     }
 });
+
+test("a non-string timestamp falls back instead of throwing", () => {
+    const hostile = JSON.stringify({ signal_type: "execution", timestamp: { toString: null } });
+    const [entry] = mergeSignalEntries(null, [{ name: "x.json", raw: hostile, timeMs: 7 }]);
+    assert.equal(entry.timeMs, 7);
+});
+
+test("dates each pushed file by the upstream commit that last changed it", { skip: !gitPath }, async () => {
+    const w = makeWorkshop();
+    try {
+        const at = (iso) => ({ ...process.env, GIT_AUTHOR_DATE: iso, GIT_COMMITTER_DATE: iso });
+        writeSignal(w.project, "desks/forge/.signals/undated.json", { signal_type: "execution" });
+        execFileSync("git", ["add", "-A"], { cwd: w.project });
+        execFileSync("git", ["commit", "-q", "-m", "signal"], { cwd: w.project, env: at("2026-03-01T00:00:00Z") });
+        writeFileSync(join(w.project, "README.md"), "later, unrelated");
+        execFileSync("git", ["add", "-A"], { cwd: w.project });
+        execFileSync("git", ["commit", "-q", "-m", "later"], { cwd: w.project, env: at("2026-03-05T00:00:00Z") });
+        git(w.project, "push", "-q", "origin", "HEAD:master");
+        const result = await readPushedSignals({ gitPath, workshopDir: w.workshop, isDeskRoot });
+        assert.equal(result.files.length, 1);
+        assert.equal(result.files[0].timeMs, Date.parse("2026-03-01T00:00:00Z"));
+    } finally {
+        w.cleanup();
+    }
+});

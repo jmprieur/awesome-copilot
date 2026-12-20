@@ -41,7 +41,8 @@ export function pushedSignalsEnabledByDefault(envValue) {
 // carry an ISO-8601 `timestamp` (or `emitted_at`); fall back otherwise.
 export function signalTime(parsed, fallbackMs) {
     const explicit = parsed && (parsed.timestamp || parsed.emitted_at);
-    if (explicit) {
+    // Only strings: Date.parse coerces objects and can throw on hostile input.
+    if (typeof explicit === "string") {
         const t = Date.parse(explicit);
         if (Number.isFinite(t)) return t;
     }
@@ -259,13 +260,19 @@ export async function readPushedSignals({ gitPath, workshopDir, isDeskRoot, fetc
     for (const change of parseDiffTreeRaw(diff.stdout)) {
         if (!change.path.startsWith(prefix)) continue;
         const parsed = parseSignalPath(change.path.slice(prefix.length), isDeskRoot);
-        if (parsed) wanted.push({ ...parsed, oid: change.oid });
+        if (parsed) wanted.push({ ...parsed, oid: change.oid, path: change.path });
         if (wanted.length >= MAX_PUSHED_FILES) break;
     }
     if (wanted.length === 0) return { status: "ok", ref, files: [], fetched };
 
-    const commitTime = await git(gitPath, workshopDir, ["show", "-s", "--format=%ct", tipOid]);
-    const tipTimeMs = commitTime.ok ? Number(commitTime.stdout.toString("utf8").trim()) * 1000 : 0;
+    // Date each file by the newest upstream commit that changed it, so an
+    // unrelated later push doesn't make an old undated signal look new.
+    const history = await git(gitPath, workshopDir, [
+        "-c", "core.quotePath=false",
+        "log", "--format=@%ct", "--name-only", "--no-renames", "--diff-filter=AM",
+        `${baseOid}..${tipOid}`, "--", ":(top)*/.signals/*.json",
+    ]);
+    const changedAtMs = history.ok ? parseLogNameOnly(history.stdout) : new Map();
 
     const blobs = await git(gitPath, workshopDir, ["cat-file", "--batch"], {
         input: wanted.map((w) => w.oid).join("\n") + "\n",
@@ -282,10 +289,26 @@ export async function readPushedSignals({ gitPath, workshopDir, isDeskRoot, fetc
             deskName: w.deskName,
             fileName: w.fileName,
             raw: blob.toString("utf8"),
-            timeMs: Number.isFinite(tipTimeMs) ? tipTimeMs : 0,
+            timeMs: changedAtMs.get(w.path) ?? 0,
         });
     }
     return { status: "ok", ref, files, fetched };
+}
+
+// Parse `git log --format=@%ct --name-only` (newest first) into
+// path -> time (ms) of the newest commit that touched it.
+export function parseLogNameOnly(buffer) {
+    const times = new Map();
+    let current = null;
+    for (const line of buffer.toString("utf8").split(/\r?\n/)) {
+        if (line.startsWith("@")) {
+            const seconds = Number(line.slice(1));
+            current = Number.isFinite(seconds) ? seconds * 1000 : null;
+        } else if (line && current !== null && !times.has(line)) {
+            times.set(line, current);
+        }
+    }
+    return times;
 }
 
 // Per-workshop cache with a throttled background refresh. snapshot() never
