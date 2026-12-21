@@ -1,7 +1,9 @@
 // Extension: signals-dashboard
 // Live dashboard showing agent signals from workshop desks.
 // Scans desks/*/.signals/ (plus classroom/ and any top-level *-desks/ group
-// folder) for JSON files, renders the latest signal per desk.
+// folder) for JSON files, renders the latest signal per desk. Signals pushed
+// to the checkout's upstream branch but not pulled yet are read from git and
+// merged in (see pushed-signals.mjs).
 // Supports stashing desks (48hr hold) and restoring them.
 
 import { createServer } from "node:http";
@@ -36,6 +38,14 @@ import {
     serializeLocalDelegationState,
     windowsLocalDelegationCmdPrefix,
 } from "./local-delegation.mjs";
+import {
+    createPushedSignalsSync,
+    groupPushedSignals,
+    mergeSignalEntries,
+    pushedSignalsEnabledByDefault,
+    readPushedSignals,
+    signalTime,
+} from "./pushed-signals.mjs";
 
 const servers = new Map();
 const STASH_TTL_MS = 48 * 60 * 60 * 1000;
@@ -43,6 +53,15 @@ const MCP_DISCOVERY_TTL_MS = 5 * 60 * 1000;
 const MCP_DISCOVERY_MAX_BYTES = 1024 * 1024;
 const DEFAULT_DESK_PROFILE = normalizeDeskProfile(process.env.WORKSHOP_DESK_PROFILE);
 const mcpDiscoveryCache = new Map();
+const PULL_SIGNALS_DEFAULT = pushedSignalsEnabledByDefault(process.env.WORKSHOP_PULL_SIGNALS);
+// git is resolved per run (at most once a minute) and never from inside the
+// workshop, so a checked-in git.exe can't be picked up.
+const pushedSignalsSync = createPushedSignalsSync({
+    read: (options) => readPushedSignals({
+        ...options,
+        gitPath: resolveOnPath("git", { directOnly: true, excludedRoot: options.workshopDir }),
+    }),
+});
 
 // Serialize stash read-modify-write per workshop. The UI fires stash/restore
 // POSTs without awaiting each other, so two overlapping mutations could both
@@ -95,6 +114,10 @@ async function listDeskRoots(workshopDir) {
         .map((entry) => entry.name)
         .sort(compareFolderNames);
     return [...BUILTIN_DESK_ROOTS, ...groups];
+}
+
+function isDeskRootName(name) {
+    return BUILTIN_DESK_ROOTS.includes(name) || isDeskGroupName(name);
 }
 
 function deskIdFor(group, deskName) {
@@ -600,19 +623,6 @@ function toCount(v) {
     return Math.floor(n);
 }
 
-// Prefer an explicit, persisted timestamp over filesystem mtime. A git
-// clone/checkout resets mtimes (often to a single instant), which would
-// otherwise scramble "latest" ordering and outcome pairing. Signals may carry
-// an ISO-8601 `timestamp` (or `emitted_at`); fall back to mtime when absent.
-function signalTime(parsed, mtimeMs) {
-    const explicit = parsed && (parsed.timestamp || parsed.emitted_at);
-    if (explicit) {
-        const t = Date.parse(explicit);
-        if (Number.isFinite(t)) return t;
-    }
-    return mtimeMs;
-}
-
 // Reject cross-site POSTs to the state-changing /api/* routes (CSRF). The panel
 // loads as a top-level loopback document, so its own fetches are same-origin
 // (Origin === our loopback origin) and header-less / non-web-scheme callers fall
@@ -718,136 +728,177 @@ async function restoreDesk(workshopDir, deskId) {
 
 // --- Signal reading ---
 
-async function scanSignals(workshopDir) {
-    const results = [];
-    for (const group of await listDeskRoots(workshopDir)) {
-        const parent = join(workshopDir, group);
-        let entries;
-        try { entries = await readdir(parent, { withFileTypes: true }); }
-        catch { continue; }
+function awaitingDesk(desk) {
+    return {
+        ...desk, signalType: "none", agentName: desk.deskName,
+        confidence: 0, accuracy: 0, completeness: 0, intent: 0,
+        whatWorked: "", whatWasHard: "", skillGap: "",
+        escalationReason: null, escalationBlocked: null, recommendation: null,
+        emittedAt: null, signalCount: 0, tokensIn: 0, tokensOut: 0, model: null,
+    };
+}
 
+// Read one desk's .signals/*.json. Returns null when the folder is missing.
+// Unreadable or non-object files stay in the list (they still count) with
+// parsed = null.
+async function readLocalSignalEntries(sigDir) {
+    let names;
+    try { names = await readdir(sigDir); }
+    catch { return null; }
+    const entries = [];
+    for (const name of names.filter((f) => f.endsWith(".json"))) {
+        const fp = join(sigDir, name);
+        try {
+            const s = await stat(fp);
+            let parsed = JSON.parse(await readFile(fp, "utf-8"));
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) parsed = null;
+            entries.push({ name, parsed, timeMs: signalTime(parsed, s.mtimeMs) });
+        } catch {
+            entries.push({ name, parsed: null, timeMs: 0 });
+        }
+    }
+    return entries;
+}
+
+// Summarize a desk from its signal entries: the latest execution/partnership/
+// escalation signal plus any matching outcome signal.
+function summarizeDesk(desk, entries) {
+    if (!entries || entries.length === 0) return awaitingDesk(desk);
+    let latest = null, latestTime = 0;
+    const allSignals = [];
+    for (const entry of entries) {
+        if (!entry.parsed) continue;
+        allSignals.push({ parsed: entry.parsed, mtimeMs: entry.timeMs });
+        // Latest non-outcome signal (execution, partnership, escalation)
+        if ((entry.parsed.signal_type || "execution") !== "outcome" && entry.timeMs > latestTime) {
+            latestTime = entry.timeMs; latest = entry;
+        }
+    }
+    // Files exist but none parsed into a usable non-outcome signal (malformed
+    // JSON, or outcome-only). Keep the desk visible as "awaiting" instead of
+    // silently dropping it from the board.
+    if (!latest) return awaitingDesk(desk);
+    try {
+        const sig = latest.parsed;
+        const intentRaw = sig.intent || sig.self_assessment?.intent || null;
+
+        // Find outcome signal matched by run_id (if any)
+        let outcome = null;
+        if (sig.run_id) {
+            const outcomeSignals = allSignals
+                .filter(s => s.parsed.signal_type === "outcome" && s.parsed.run_id === sig.run_id);
+            if (outcomeSignals.length > 0) {
+                outcome = outcomeSignals.sort((a, b) => b.mtimeMs - a.mtimeMs)[0].parsed;
+            }
+        }
+        // Also check for any recent outcome (within 1hr of latest signal) if no run_id match
+        if (!outcome) {
+            const recentOutcomes = allSignals
+                .filter(s => s.parsed.signal_type === "outcome" && s.mtimeMs >= latestTime && (s.mtimeMs - latestTime) < 3600000)
+                .sort((a, b) => a.mtimeMs - b.mtimeMs);
+            if (recentOutcomes.length > 0) outcome = recentOutcomes[0].parsed;
+        }
+
+        // Compute honesty gap if we have both self-assessment and outcome
+        let honestyGap = null;
+        if (outcome && sig.self_assessment) {
+            const selfConf = toScore(sig.self_assessment.confidence);
+            const outcomeRating = toScore(outcome.quality_rating);
+            if (selfConf > 0 && outcomeRating > 0) {
+                honestyGap = Math.abs(selfConf - outcomeRating);
+            }
+        }
+
+        return {
+            ...desk,
+            pushed: latest.source === "pushed",
+            signalType: sig.signal_type || "execution",
+            subtype: sig.subtype || sig.signal_type || "execution",
+            agentName: sig.agent_name || desk.deskName,
+            intentText: typeof intentRaw === "string" ? intentRaw : null,
+            intentScore: toScore(intentRaw),
+            confidence: toScore(sig.self_assessment?.confidence),
+            accuracy: toScore(sig.self_assessment?.accuracy),
+            completeness: toScore(sig.self_assessment?.completeness),
+            whatWorked: sig.patterns?.what_worked || "",
+            whatWasHard: sig.patterns?.what_was_hard || "",
+            skillGap: sig.patterns?.skill_gap || "",
+            escalationReason: sig.escalation?.reason || null,
+            escalationBlocked: sig.escalation?.blocked_on || null,
+            recommendation: sig.escalation?.recommendation || null,
+            emittedAt: new Date(latestTime).toISOString(),
+            signalCount: entries.length,
+            tokensIn: toCount(sig.usage?.tokens_in),
+            tokensOut: toCount(sig.usage?.tokens_out),
+            model: sig.usage?.model || null,
+            // Outcome signal fields
+            outcomeRating: outcome ? (toScore(outcome.quality_rating) || null) : null,
+            outcomeEffort: outcome?.effort_to_merge || null,
+            outcomeIssues: Array.isArray(outcome?.issues_found) ? outcome.issues_found : [],
+            outcomeAgent: outcome?.agent_name || null,
+            honestyGap: honestyGap,
+        };
+    } catch {
+        return null;
+    }
+}
+
+// pushedFiles: signal files from the upstream branch that this checkout has
+// not pulled yet (pushed-signals.mjs). They are merged per file with the local
+// ones; desks that only exist upstream are listed with pushedOnly: true.
+async function scanSignals(workshopDir, pushedFiles = null) {
+    const pushedDesks = groupPushedSignals(pushedFiles);
+    const roots = await listDeskRoots(workshopDir);
+    const groups = [
+        ...BUILTIN_DESK_ROOTS,
+        ...[...new Set([
+            ...roots.filter((root) => !BUILTIN_DESK_ROOTS.includes(root)),
+            ...[...pushedDesks.values()].map((d) => d.group).filter((g) => !BUILTIN_DESK_ROOTS.includes(g)),
+        ])].sort(compareFolderNames),
+    ];
+    const results = [];
+    for (const group of groups) {
+        const parent = join(workshopDir, group);
+        let entries = [];
+        try { entries = await readdir(parent, { withFileTypes: true }); } catch {}
+        const localNames = new Set();
         for (const entry of entries) {
             if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+            localNames.add(entry.name);
             const desk = { deskId: deskIdFor(group, entry.name), group, deskName: entry.name };
-            const sigDir = join(parent, entry.name, ".signals");
-            let sigFiles;
-            try { sigFiles = await readdir(sigDir); }
-            catch {
-                results.push({
-                    ...desk, signalType: "none", agentName: entry.name,
-                    confidence: 0, accuracy: 0, completeness: 0, intent: 0,
-                    whatWorked: "", whatWasHard: "", skillGap: "",
-                    escalationReason: null, escalationBlocked: null, recommendation: null,
-                    emittedAt: null, signalCount: 0, tokensIn: 0, tokensOut: 0, model: null,
-                });
-                continue;
-            }
-
-            const jsonFiles = sigFiles.filter(f => f.endsWith(".json"));
-            if (jsonFiles.length === 0) {
-                results.push({
-                    ...desk, signalType: "none", agentName: entry.name,
-                    confidence: 0, accuracy: 0, completeness: 0, intent: 0,
-                    whatWorked: "", whatWasHard: "", skillGap: "",
-                    escalationReason: null, escalationBlocked: null, recommendation: null,
-                    emittedAt: null, signalCount: 0, tokensIn: 0, tokensOut: 0, model: null,
-                });
-                continue;
-            }
-
-            // Read all signals, separate by type, find latest execution/partnership + any outcome signals
-            let latest = null, latestTime = 0;
-            const allSignals = [];
-            for (const f of jsonFiles) {
-                const fp = join(sigDir, f);
-                try {
-                    const s = await stat(fp);
-                    const raw = await readFile(fp, "utf-8");
-                    const parsed = JSON.parse(raw);
-                    const emittedMs = signalTime(parsed, s.mtimeMs);
-                    allSignals.push({ parsed, mtimeMs: emittedMs, path: fp });
-                    // Latest non-outcome signal (execution, partnership, escalation)
-                    if ((parsed.signal_type || "execution") !== "outcome" && emittedMs > latestTime) {
-                        latestTime = emittedMs; latest = { parsed, mtimeMs: emittedMs };
-                    }
-                } catch {}
-            }
-            if (!latest) {
-                // Files exist but none parsed into a usable non-outcome signal
-                // (malformed JSON, or outcome-only). Keep the desk visible as
-                // "awaiting" instead of silently dropping it from the board.
-                results.push({
-                    ...desk, signalType: "none", agentName: entry.name,
-                    confidence: 0, accuracy: 0, completeness: 0, intent: 0,
-                    whatWorked: "", whatWasHard: "", skillGap: "",
-                    escalationReason: null, escalationBlocked: null, recommendation: null,
-                    emittedAt: null, signalCount: 0, tokensIn: 0, tokensOut: 0, model: null,
-                });
-                continue;
-            }
-            try {
-                const sig = latest.parsed;
-                const intentRaw = sig.intent || sig.self_assessment?.intent || null;
-
-                // Find outcome signal matched by run_id (if any)
-                let outcome = null;
-                if (sig.run_id) {
-                    const outcomeSignals = allSignals
-                        .filter(s => s.parsed.signal_type === "outcome" && s.parsed.run_id === sig.run_id);
-                    if (outcomeSignals.length > 0) {
-                        outcome = outcomeSignals.sort((a, b) => b.mtimeMs - a.mtimeMs)[0].parsed;
-                    }
-                }
-                // Also check for any recent outcome (within 1hr of latest signal) if no run_id match
-                if (!outcome) {
-                    const recentOutcomes = allSignals
-                        .filter(s => s.parsed.signal_type === "outcome" && s.mtimeMs >= latestTime && (s.mtimeMs - latestTime) < 3600000)
-                        .sort((a, b) => a.mtimeMs - b.mtimeMs);
-                    if (recentOutcomes.length > 0) outcome = recentOutcomes[0].parsed;
-                }
-
-                // Compute honesty gap if we have both self-assessment and outcome
-                let honestyGap = null;
-                if (outcome && sig.self_assessment) {
-                    const selfConf = toScore(sig.self_assessment.confidence);
-                    const outcomeRating = toScore(outcome.quality_rating);
-                    if (selfConf > 0 && outcomeRating > 0) {
-                        honestyGap = Math.abs(selfConf - outcomeRating);
-                    }
-                }
-
-                results.push({
-                    ...desk,
-                    signalType: sig.signal_type || "execution",
-                    subtype: sig.subtype || sig.signal_type || "execution",
-                    agentName: sig.agent_name || entry.name,
-                    intentText: typeof intentRaw === "string" ? intentRaw : null,
-                    intentScore: toScore(intentRaw),
-                    confidence: toScore(sig.self_assessment?.confidence),
-                    accuracy: toScore(sig.self_assessment?.accuracy),
-                    completeness: toScore(sig.self_assessment?.completeness),
-                    whatWorked: sig.patterns?.what_worked || "",
-                    whatWasHard: sig.patterns?.what_was_hard || "",
-                    skillGap: sig.patterns?.skill_gap || "",
-                    escalationReason: sig.escalation?.reason || null,
-                    escalationBlocked: sig.escalation?.blocked_on || null,
-                    recommendation: sig.escalation?.recommendation || null,
-                    emittedAt: new Date(latestTime).toISOString(),
-                    signalCount: jsonFiles.length,
-                    tokensIn: toCount(sig.usage?.tokens_in),
-                    tokensOut: toCount(sig.usage?.tokens_out),
-                    model: sig.usage?.model || null,
-                    // Outcome signal fields
-                    outcomeRating: outcome ? (toScore(outcome.quality_rating) || null) : null,
-                    outcomeEffort: outcome?.effort_to_merge || null,
-                    outcomeIssues: Array.isArray(outcome?.issues_found) ? outcome.issues_found : [],
-                    outcomeAgent: outcome?.agent_name || null,
-                    honestyGap: honestyGap,
-                });
-            } catch {}
+            const local = await readLocalSignalEntries(join(parent, entry.name, ".signals"));
+            const pushed = pushedDesks.get(desk.deskId)?.files;
+            const summary = summarizeDesk(desk, pushed ? mergeSignalEntries(local, pushed) : local);
+            if (summary) results.push(summary);
+        }
+        const pushedOnly = [...pushedDesks.values()]
+            .filter((d) => d.group === group && !localNames.has(d.deskName))
+            .sort((a, b) => compareFolderNames(a.deskName, b.deskName));
+        for (const d of pushedOnly) {
+            const desk = { deskId: deskIdFor(group, d.deskName), group, deskName: d.deskName };
+            const summary = summarizeDesk(desk, mergeSignalEntries(null, d.files));
+            if (summary) results.push({ ...summary, pushedOnly: true });
         }
     }
     return results;
+}
+
+// Last pushed-signals result for this panel (null when pulling is off). Never
+// waits on git; starts a throttled background fetch when one is due.
+function pushedSignalsSnapshot(entry) {
+    if (!entry?.pullSignals) return null;
+    return pushedSignalsSync.snapshot({ workshopDir: entry.workshopDir, isDeskRoot: isDeskRootName });
+}
+
+function describePushedSignals(pushed) {
+    if (!pushed) return null;
+    return {
+        status: pushed.status,
+        ref: pushed.ref,
+        fetched: pushed.fetched,
+        pushedSignalCount: pushed.files.length,
+        checkedAt: pushed.checkedAtMs ? new Date(pushed.checkedAtMs).toISOString() : null,
+    };
 }
 
 // --- Sorting: escalations → recent signals → no signals ---
@@ -963,7 +1014,36 @@ function renderLocalDelegationControl(localDelegation) {
     </div>`;
 }
 
-function renderSummaryBar(activeSignals, localDelegation) {
+const PUSHED_STATUS_LABELS = {
+    "git-missing": "git not found",
+    "not-a-repo": "not a git checkout",
+    "detached": "detached HEAD",
+    "no-upstream": "no upstream branch",
+    "no-merge-base": "no common history with upstream",
+    "read-failed": "could not read upstream",
+};
+
+function renderPushedBadge(pushed) {
+    if (!pushed) return "";
+    const ref = pushed.ref || "upstream";
+    const checked = pushed.checkedAtMs ? timeSince(new Date(pushed.checkedAtMs).toISOString()) : "—";
+    let text, color = "#475569", title;
+    if (pushed.status === "ok" || pushed.status === "up-to-date") {
+        const n = pushed.files.length;
+        text = n > 0 ? `⇣ ${n} pushed signal${n !== 1 ? "s" : ""} from ${ref}` : `⇣ ${ref}`;
+        if (n > 0) color = "#7dd3fc";
+        title = pushed.fetched
+            ? `Fetched ${ref} ${checked}. Signals pushed there but not pulled into this checkout are shown.`
+            : `Could not fetch ${ref} (checked ${checked}); showing the last fetched copy.`;
+        if (!pushed.fetched) text += " · offline";
+    } else {
+        text = `⇣ ${PUSHED_STATUS_LABELS[pushed.status] || pushed.status}`;
+        title = `Pushed signals unavailable (checked ${checked}); local signals only.`;
+    }
+    return `<span style="font-size:11px;color:${color};" title="${esc(title)}">${esc(text)}</span>`;
+}
+
+function renderSummaryBar(activeSignals, localDelegation, pushed = null) {
     const escalations = activeSignals.filter(s => s.signalType === "escalation").length;
     const withSignals = activeSignals.filter(s => s.signalType !== "none").length;
     const awaiting = activeSignals.filter(s => s.signalType === "none").length;
@@ -1006,6 +1086,7 @@ function renderSummaryBar(activeSignals, localDelegation) {
             ${tokenBadge}
             ${calibrationBadge}
             ${escBadge}
+            ${renderPushedBadge(pushed)}
             ${renderLocalDelegationControl(localDelegation)}
         </div>
         ${avgBlock}
@@ -1032,6 +1113,11 @@ function renderSignalCard(sig, showGroups = false, title = sig.deskName) {
         : sig.subtype === "done"
         ? `<span style="background:#052e16;color:#86efac;padding:2px 8px;border-radius:4px;font-size:11px;">✓ done</span>`
         : `<span style="background:#0c2d48;color:#7dd3fc;padding:2px 8px;border-radius:4px;font-size:11px;">✓ checkpoint</span>`;
+
+    // A desk that so far exists only upstream has no local folder to open yet.
+    const pushedOnlyNote = sig.pushedOnly
+        ? `<span style="font-size:10px;color:#64748b;" title="Pushed upstream; pull the workshop checkout to open it here">pushed · not pulled</span>`
+        : "";
 
     const stashBtn = `<button data-act="stash" data-desk="${esc(sig.deskId)}"
         style="background:none;border:1px solid #1e293b;color:#475569;padding:2px 8px;border-radius:4px;
@@ -1157,8 +1243,8 @@ function renderSignalCard(sig, showGroups = false, title = sig.deskName) {
             <div style="display:flex;align-items:center;gap:8px;">
                 ${(sig.tokensIn || sig.tokensOut) ? `<span style="font-size:10px;color:#334155;background:#0f172a;border:1px solid #1e293b;padding:1px 6px;border-radius:3px;" title="in: ${sig.tokensIn} · out: ${sig.tokensOut}${sig.model ? ' · ' + esc(sig.model) : ''}">🪙 ${formatTokens(sig.tokensIn + sig.tokensOut)}</span>` : ""}
                 <span style="font-size:11px;color:#475569;">${timeSince(sig.emittedAt)}${sig.signalCount ? ` · ${sig.signalCount}` : ""}</span>
-                ${openBtn}
-                ${connectedBtn}
+                ${sig.pushedOnly ? pushedOnlyNote : `${openBtn}
+                ${connectedBtn}`}
                 ${stashBtn}
             </div>
         </div>
@@ -1223,7 +1309,7 @@ function renderDeskGroups(activeSignals, groupOrder) {
     }).join("");
 }
 
-function renderDashboard(signals, stashed, capabilityToken, localDelegation) {
+function renderDashboard(signals, stashed, capabilityToken, localDelegation, pushed = null) {
     const activeSignals = sortSignals(signals.filter(s => !stashed.some(e => e.id === s.deskId)));
     const localDelegationState = localDelegation || currentLocalDelegationLaunch("off");
     // Scan order is desks, classroom, then *-desks groups. Group the board only
@@ -1262,7 +1348,7 @@ function renderDashboard(signals, stashed, capabilityToken, localDelegation) {
 
     // Always show the Local Delegation control so operators can see availability
     // even before the first desk signal arrives.
-    const summaryBar = renderSummaryBar(activeSignals, localDelegationState);
+    const summaryBar = renderSummaryBar(activeSignals, localDelegationState, pushed);
 
     const stashedSection = stashed.length > 0 ? `
         <div style="margin-top:20px;padding-top:12px;border-top:1px solid #1a1a1a;">
@@ -1562,12 +1648,13 @@ async function startServer(instanceId, workshopDir) {
             return;
         }
 
-        const signals = await scanSignals(workshopDir);
+        const pushed = pushedSignalsSnapshot(servers.get(instanceId));
+        const signals = await scanSignals(workshopDir, pushed?.files);
         const stashed = await readStash(workshopDir);
         const preference = await readLocalDelegationPreference(workshopDir);
         const localDelegation = currentLocalDelegationLaunch(preference);
         res.setHeader("Content-Type", "text/html; charset=utf-8");
-        res.end(renderDashboard(signals, stashed, capabilityToken, localDelegation));
+        res.end(renderDashboard(signals, stashed, capabilityToken, localDelegation, pushed));
         } catch (err) {
             // Top-level boundary: never leave a request hanging or let a
             // rejection become an unhandled crash — e.g. malformed %-encoding
@@ -1602,9 +1689,18 @@ const actionHandlers = {
     refresh: async (ctx) => {
         const entry = servers.get(ctx.instanceId);
         if (!entry) return { error: "Dashboard not open" };
-        const signals = await scanSignals(entry.workshopDir);
+        // An explicit refresh waits for a fetch (sharing one already running).
+        const pushed = entry.pullSignals
+            ? await pushedSignalsSync.refresh({ workshopDir: entry.workshopDir, isDeskRoot: isDeskRootName })
+            : null;
+        const signals = await scanSignals(entry.workshopDir, pushed?.files);
         const stashed = await readStash(entry.workshopDir);
-        return { signals, stashed, activeCount: signals.filter(s => !stashed.some(e => e.id === s.deskId)).length };
+        return {
+            signals,
+            stashed,
+            activeCount: signals.filter(s => !stashed.some(e => e.id === s.deskId)).length,
+            pushedSignals: describePushedSignals(pushed),
+        };
     },
     stash: async (ctx) => {
         const entry = servers.get(ctx.instanceId);
@@ -1703,6 +1799,11 @@ const session = await joinSession({
                     servers.set(ctx.instanceId, entry);
                 }
                 entry.launchPreferences = launchPreferences;
+                entry.pullSignals = typeof ctx.input?.pullSignals === "boolean"
+                    ? ctx.input.pullSignals
+                    : PULL_SIGNALS_DEFAULT;
+                // Start the first fetch now so pushed signals show up quickly.
+                pushedSignalsSnapshot(entry);
                 return { title: "🪨 Cairn · Signals", url: entry.url };
             },
             onClose: async (ctx) => {
